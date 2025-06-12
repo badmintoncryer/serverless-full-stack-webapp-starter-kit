@@ -31,15 +31,13 @@ export class AsyncJob extends Construct {
       timeout: Duration.minutes(10),
       architecture: Architecture.ARM_64,
       environment: {
-        ...database.getLambdaEnvironment('main'),
+        ...database.getLambdaEnvironment(),
         EVENT_HTTP_ENDPOINT: eventBus.httpEndpoint,
       },
-      vpc: database.cluster.vpc,
       // limit concurrency to mitigate any possible EDoS attacks
       reservedConcurrentExecutions: 1,
     });
 
-    handler.connections.allowToDefaultPort(database);
     eventBus.api.grantPublish(handler);
 
     handler.addToRolePolicy(

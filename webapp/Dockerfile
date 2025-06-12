@@ -14,6 +14,7 @@ ENV USER_POOL_CLIENT_ID="dummy"
 ENV USER_POOL_ID="dummy"
 ENV AMPLIFY_APP_ORIGIN="https://dummy.example.com"
 ENV COGNITO_DOMAIN="dummy.example.com"
+ENV DATABASE_ENDPOINT="dummy.example.com"
 RUN --mount=type=cache,target=/build/.next/cache npm run build
 
 FROM public.ecr.aws/lambda/nodejs:22 AS runner

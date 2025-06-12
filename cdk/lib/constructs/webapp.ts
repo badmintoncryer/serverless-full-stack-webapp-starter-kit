@@ -63,17 +63,15 @@ export class Webapp extends Construct {
       code: image.toLambdaDockerImageCode(),
       timeout: Duration.minutes(3),
       environment: {
-        ...database.getLambdaEnvironment('main'),
+        ...database.getLambdaEnvironment(),
         COGNITO_DOMAIN: auth.domainName,
         USER_POOL_ID: auth.userPool.userPoolId,
         USER_POOL_CLIENT_ID: auth.client.userPoolClientId,
         ASYNC_JOB_HANDLER_ARN: asyncJob.handler.functionArn,
       },
-      vpc: database.cluster.vpc,
       memorySize: 512,
       architecture: Architecture.ARM_64,
     });
-    handler.connections.allowToDefaultPort(database);
     asyncJob.handler.grantInvoke(handler);
 
     const service = new CloudFrontLambdaFunctionUrlService(this, 'Resource', {
@@ -129,32 +127,11 @@ export class Webapp extends Construct {
       });
     }
 
-    const migrationRunner = new DockerImageFunction(this, 'MigrationRunner', {
-      code: DockerImageCode.fromImageAsset(join('..', 'webapp'), {
-        platform: Platform.LINUX_ARM64,
-        cmd: ['migration-runner.handler'],
-        file: 'job.Dockerfile',
-      }),
-      architecture: Architecture.ARM_64,
-      timeout: Duration.minutes(5),
-      environment: {
-        ...database.getLambdaEnvironment('main'),
-      },
-      vpc: database.cluster.vpc,
-      memorySize: 256,
-    });
-    migrationRunner.connections.allowToDefaultPort(database);
-
     // // run database migration during CDK deployment
     // const trigger = new Trigger(this, 'MigrationTrigger', {
     //   handler: migrationRunner,
     // });
     // // make sure migration is executed after the database cluster is available.
     // trigger.node.addDependency(database.cluster);
-
-    new CfnOutput(Stack.of(this), 'MigrationFunctionName', { value: migrationRunner.functionName });
-    new CfnOutput(Stack.of(this), 'MigrationCommand', {
-      value: `aws lambda invoke --function-name ${migrationRunner.functionName} --payload '{"command":"deploy"}' --cli-binary-format raw-in-base64-out /dev/stdout`,
-    });
   }
 }
