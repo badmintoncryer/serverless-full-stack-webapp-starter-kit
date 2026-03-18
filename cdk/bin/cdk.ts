@@ -5,6 +5,7 @@ import { MainStack } from '../lib/main-stack';
 import { UsEast1Stack } from '../lib/us-east-1-stack';
 
 const app = new cdk.App();
+cdk.Tags.of(app).add('Application', 'ServerlessWebappStarterKit');
 
 interface EnvironmentProps {
   account: string;
