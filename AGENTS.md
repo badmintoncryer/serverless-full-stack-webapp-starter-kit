@@ -56,16 +56,17 @@ The project uses Aurora DSQL with Drizzle ORM. Schema is defined in `packages/db
 DSQL constraints:
 
 - No SERIAL/SEQUENCE — use UUID
-- No FOREIGN KEY — use Drizzle `relations()` for query builder joins
+- FOREIGN KEY is supported. Declare it with `.references()` in the schema; `generate` appends the `NOT VALID` that DSQL requires on `ADD CONSTRAINT`. Keep `relations()` too — it drives query builder joins and is independent of the SQL constraint.
 - JSON: `json`/`jsonb` are supported (stored compressed; 1 MiB compressed-size limit) but **not indexable** — extract fields you filter or sort on into their own columns. Prefer `jsonb`.
 - No TRUNCATE — use `DELETE FROM` instead
 - CREATE INDEX must use ASYNC keyword
 - 1 DDL per transaction
-- ALTER TABLE only supports: ADD COLUMN, RENAME COLUMN/TABLE/CONSTRAINT, SET SCHEMA, OWNER TO, and IDENTITY operations. Everything else (DROP COLUMN, ALTER COLUMN TYPE, SET/DROP NOT NULL, SET/DROP DEFAULT, DROP CONSTRAINT) requires table recreation.
+- ALTER TABLE only supports: ADD COLUMN, ADD CONSTRAINT (with `NOT VALID`), `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT`, DROP CONSTRAINT, ALTER CONSTRAINT, RENAME COLUMN/TABLE/CONSTRAINT, SET SCHEMA, OWNER TO, and IDENTITY operations. Everything else (DROP COLUMN, ALTER COLUMN TYPE, SET/DROP NOT NULL, SET/DROP DEFAULT) requires table recreation.
 
 - `db.query.*.findMany()` with `exists()`/`sql` subqueries causes alias errors on DSQL (drizzle-team/drizzle-orm#3068). Use `db.select().from()` instead. `findFirst()` is safe.
 - Drizzle relational queries can't do `_count` or nested `where` on relations. For list views needing cross-table aggregates or per-row flags, batch-fetch by ids (one query per related table) and merge in JS — never per-row queries (N+1).
-- No FK cascade. Delete children explicitly. Default: wrap the deletes in `db.transaction()`. Exception: if a delete can exceed the 3,000-row/transaction limit, batch it in chunks across separate transactions (`DELETE ... WHERE id IN (SELECT id ... LIMIT n)` — DSQL has no `DELETE ... LIMIT`).
+- FK referential actions default to `NO ACTION`. `CASCADE`/`SET NULL`/`SET DEFAULT` modify child rows inside the deleting transaction and count towards the 3,000-row/transaction limit, so prefer `NO ACTION`/`RESTRICT` whenever child-row cardinality is unbounded, and delete children explicitly instead. Default: wrap the deletes in `db.transaction()`. Exception: if a delete can exceed the 3,000-row/transaction limit, batch it in chunks across separate transactions (`DELETE ... WHERE id IN (SELECT id ... LIMIT n)` — DSQL has no `DELETE ... LIMIT`).
+- FK checks add reads to every DML on a referenced or referencing table, and conflicts surface at commit as a serialization error (`OC000` / SQLSTATE `40001`) rather than a wait — retry those transactions.
 
 ### Database migration
 
@@ -127,5 +128,5 @@ This section applies **only if the git remote of this repository is `aws-samples
 - Do not add `middleware.ts`. It is deprecated in Next.js 16; route protection lives in `proxy.ts` (the renamed file convention), which runs in the Node.js Lambda runtime.
 - Do not hardcode AWS region or account IDs in application code. Use CDK context or environment variables. Exception: CloudFront-adjacent resources (WAF Web ACL with `CLOUDFRONT` scope, Lambda@Edge) must be created in `us-east-1` — the dedicated `UsEast1Stack` and `EdgeFunction` construct hardcode this by design.
 - Do not add `NEXT_PUBLIC_` env vars to `.env.local` for deployed builds — they must be set as CDK build args in `webapp.ts`.
-- Do not use `.references()` in Drizzle schema — DSQL does not support foreign keys. Use `relations()` instead.
+- Do not hand-write `ALTER TABLE ... ADD CONSTRAINT` without `NOT VALID` — DSQL rejects it. `generate` appends it for you; validate existing rows afterwards with `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT`.
 - Do not use `serial`, `smallserial`, or `bigserial` column types — DSQL has no sequences. Use `uuid`/`text`. (`json`/`jsonb` are supported.)

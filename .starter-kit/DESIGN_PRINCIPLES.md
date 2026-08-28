@@ -53,7 +53,7 @@ In addition to the ordered goals above, reviewers verify:
 | Choice                                          | Rationale                                                                                                                    |
 | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | Aurora DSQL over Aurora Serverless v2           | No VPC required, true pay-per-request, IAM authentication. Eliminates NAT Instance cost and VPC complexity.                  |
-| Drizzle ORM over Prisma                         | Pure TypeScript (no `prisma generate`), `relations()` naturally fits DSQL's no-FK constraint, simpler monorepo sharing.      |
+| Drizzle ORM over Prisma                         | Pure TypeScript (no `prisma generate`), `relations()` describes joins independently of SQL-level FKs, simpler monorepo sharing. |
 | Custom migration runner over `drizzle-kit push` | DSQL requires 1 DDL per transaction. The runner splits SQL on blank lines and validates DSQL compatibility before execution. |
 | Single Lambda for all async jobs                | Reduces cold starts and simplifies deployment. `cmd` parameter selects the entry point.                                      |
 | `proxy.ts` over Next.js middleware              | Runs inside Lambda handler, avoiding cold-start CPU starvation from JWKS fetch in middleware.                                |

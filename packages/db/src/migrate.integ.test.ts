@@ -30,7 +30,8 @@ describe.skipIf(!endpoint)('migrate integration (DSQL)', () => {
     // Clean up tables from previous test
     const client = await pool.connect();
     try {
-      for (const table of ['_migrations', 'TodoItem', 'User', 'TestTable', 'TestTable_new', 'Comment']) {
+      // Referencing tables first: DROP TABLE on a referenced table fails while an FK points at it.
+      for (const table of ['_migrations', 'Comment', 'TodoItem', 'TestTable', 'TestTable_new', 'User']) {
         try {
           await client.query(`DROP TABLE IF EXISTS "${table}"`);
         } catch {
@@ -211,10 +212,11 @@ describe.skipIf(!endpoint)('migrate integration (DSQL)', () => {
   });
 
   test('I11: transformed SQL executes on DSQL', async () => {
-    // Pre-create TodoItem so the ALTER TABLE in composite.expected.sql succeeds
+    // Pre-create TodoItem so the ALTER TABLE in composite.expected.sql succeeds, and
+    // User because that fixture's Comment table now carries a real FK to it.
     fs.writeFileSync(
       path.join(tmpDir, '0001_pre.sql'),
-      'CREATE TABLE IF NOT EXISTS "TodoItem" (\n  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),\n  "title" text NOT NULL\n);',
+      'CREATE TABLE IF NOT EXISTS "User" (\n  "id" text PRIMARY KEY\n);\n\nCREATE TABLE IF NOT EXISTS "TodoItem" (\n  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),\n  "title" text NOT NULL\n);',
     );
     // Use the actual composite.expected.sql fixture (post-transform output)
     const fixturesDir = path.join(__dirname, 'fixtures');
@@ -229,6 +231,32 @@ describe.skipIf(!endpoint)('migrate integration (DSQL)', () => {
         "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('Comment', 'TodoItem')",
       );
       expect(tables.rows).toHaveLength(2);
+    } finally {
+      client.release();
+    }
+  });
+
+  test('I12: ADD CONSTRAINT ... NOT VALID enforces referential integrity (ADR-008)', async () => {
+    // Mirrors the shape of migrations/0002: drizzle-kit emits the ADD CONSTRAINT without
+    // NOT VALID, transformSql appends it, and VALIDATE CONSTRAINT runs as an async job.
+    fs.writeFileSync(
+      path.join(tmpDir, '0001_pre.sql'),
+      'CREATE TABLE IF NOT EXISTS "User" (\n  "id" text PRIMARY KEY\n);\n\nCREATE TABLE IF NOT EXISTS "TodoItem" (\n  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),\n  "userId" text NOT NULL\n);',
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, '0002_fk.sql'),
+      'ALTER TABLE "TodoItem" ADD CONSTRAINT "TodoItem_userId_User_id_fk" FOREIGN KEY ("userId") REFERENCES "public"."User"("id") ON DELETE no action ON UPDATE no action;\n\nALTER TABLE ASYNC "TodoItem" VALIDATE CONSTRAINT "TodoItem_userId_User_id_fk";',
+    );
+
+    await migrate({ pool, migrationsDir: tmpDir });
+
+    const client = await pool.connect();
+    try {
+      await client.query(`INSERT INTO "User" (id) VALUES ('u1')`);
+      // Referenced row exists → accepted.
+      await expect(client.query(`INSERT INTO "TodoItem" ("userId") VALUES ('u1')`)).resolves.toBeDefined();
+      // Referenced row missing → rejected by DSQL, not by the application.
+      await expect(client.query(`INSERT INTO "TodoItem" ("userId") VALUES ('ghost')`)).rejects.toThrow(/foreign key/i);
     } finally {
       client.release();
     }

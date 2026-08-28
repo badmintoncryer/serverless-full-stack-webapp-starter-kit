@@ -24,7 +24,7 @@ pnpm run check:migrations   # drizzle-kit check — "Everything's fine"
 `generate` runs `drizzle-kit generate` then auto-transforms the output:
 
 - `CREATE INDEX` → `CREATE INDEX ASYNC`
-- Inline `REFERENCES` / `FOREIGN KEY` clauses removed
+- `ALTER TABLE ... ADD CONSTRAINT` (`FOREIGN KEY` / `CHECK`) → ` NOT VALID` appended (DSQL requires it)
 - `--> statement-breakpoint` → blank line (statement separator)
 
 If the generated SQL contains unfixable patterns (e.g. `DROP COLUMN`, `ALTER COLUMN TYPE`), the script errors with instructions to use `drizzle-kit generate --custom` for manual table recreation.
@@ -39,12 +39,32 @@ If the generated SQL contains unfixable patterns (e.g. `DROP COLUMN`, `ALTER COL
 
 **At generate time** (check-dsql-compat):
 
-- `ALTER COLUMN TYPE`, `DROP COLUMN`, `SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `DROP CONSTRAINT`, `SERIAL`, `TRUNCATE`, `ADD COLUMN` with `DEFAULT`/`NOT NULL`/`CHECK`/`UNIQUE`/`PRIMARY KEY`
+- `ALTER COLUMN TYPE`, `DROP COLUMN`, `SET/DROP NOT NULL`, `ALTER COLUMN ... SET DEFAULT`, `DROP DEFAULT`, `SERIAL`, `TRUNCATE`, `ADD COLUMN` with `DEFAULT`/`NOT NULL`/`CHECK`/`UNIQUE`/`PRIMARY KEY`/`REFERENCES`
 
 **At migration runtime — `.sql` files only** (validateStatement, after `transformSql`):
 
-- All of the above, plus `CREATE INDEX` without `ASYNC`, `REFERENCES`, `FOREIGN KEY`.
+- All of the above, plus `CREATE INDEX` without `ASYNC` and `ADD CONSTRAINT` without `NOT VALID`.
 - `.mjs` migrations bypass `transformSql` and `validateStatement` — they invoke `pg` client APIs directly and are responsible for their own DSQL-compatible SQL.
+
+## Foreign keys
+
+DSQL supports foreign keys. Declare them with `.references()` in `src/schema.ts` and `generate` produces DDL DSQL accepts:
+
+- Inside `CREATE TABLE`, inline `REFERENCES` and table-level `FOREIGN KEY` are passed through untouched.
+- On an existing table, DSQL only accepts `ALTER TABLE ... ADD CONSTRAINT` with `NOT VALID`, so `generate` appends it. The constraint is enforced on new writes immediately, but pre-existing rows stay unchecked until you validate them:
+
+  ```sql
+  ALTER TABLE ASYNC "TodoItem" VALIDATE CONSTRAINT "TodoItem_userId_User_id_fk";
+  ```
+
+  That runs as an asynchronous DDL job (monitor it with `sys.jobs`, or block on `sys.wait_for_job('<job_id>')`), so the runner fires it and moves on — the same treatment as `CREATE INDEX ASYNC`. `migrations/0002_todo_user_fk.sql` is the worked example.
+
+Two behaviours to design around:
+
+- **Referential actions.** `NO ACTION` (the default) and `RESTRICT` only check. `CASCADE`, `SET NULL`, and `SET DEFAULT` write child rows inside your transaction and count towards the 3,000-row/transaction limit, so avoid them where child-row cardinality is unbounded.
+- **Concurrency.** FK checks add reads on referenced and referencing tables, and DSQL resolves conflicts at commit: a concurrent change to a referenced key fails the transaction with a serialization error (`OC000` / SQLSTATE `40001`) instead of blocking. Retry those transactions.
+
+Application-level checks are still worth keeping where they produce a better error than a constraint violation — `apps/webapp/src/lib/safe-action.ts` verifies the user row exists before any mutation, which doubles as the onboarding gate.
 
 ## Migration file formats
 
@@ -125,7 +145,8 @@ If `generate` instead generates an unexpected `.sql` file, the `meta/` snapshot 
 
 ## Table recreation (`.mjs`)
 
-DSQL can't `DROP COLUMN`, `ALTER COLUMN TYPE`, or change `NOT NULL`/`DEFAULT`/constraints in place.
+DSQL can't `DROP COLUMN`, `ALTER COLUMN TYPE`, or change `NOT NULL`/`DEFAULT` in place (`CHECK` and
+`FOREIGN KEY` constraints can be added and dropped — see [Foreign keys](#foreign-keys)).
 To make such a change, recreate the table with a `.mjs` migration. The pattern below is idempotent
 (safe to re-run) and verifies row counts before swapping, so a failure leaves the original intact:
 
@@ -192,10 +213,6 @@ export default async function (client) {
 - Lambda execution limit is 15 minutes. Migrations exceeding this need Step Functions (out of scope).
 - DSQL transaction limit is 3,000 rows. Batch inserts/updates/deletes must commit in chunks.
 - The zip-packaged `NodejsFunction` uses an esbuild `afterBundling` hook to copy `migrations/` verbatim (`.sql` + `.mjs`); there is no transpile step.
-
-## oxlint limitation
-
-`no-restricted-syntax` (`.references()` detection in schema files) is configured in `oxlintrc.json` but **not yet supported by oxlint** (as of v1.56.0). The SQL-level `REFERENCES` / `FOREIGN KEY` validation in `check-dsql-compat` and `migrate` serves as the fallback.
 
 ## Environment
 

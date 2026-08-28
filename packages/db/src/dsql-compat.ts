@@ -1,11 +1,23 @@
 // Pure functions for DSQL compatibility: transform drizzle-kit output and validate SQL.
 
 /**
+ * Normalize SQL for keyword matching: strip comments and double-quoted identifiers so
+ * they can't cause false positives (e.g. a column named `"default"` must not match the
+ * ADD COLUMN DEFAULT check). Removes: block comments, line comments, quoted identifiers.
+ */
+function stripForMatching(sql: string): string {
+  return sql
+    .replace(/\/\*[\s\S]*?\*\//g, '') // block comments /* ... */
+    .replace(/--[^\n]*/g, '') // line comments -- ...
+    .replace(/"[^"]*"/g, ' ') // double-quoted identifiers ("default"/"unique"/table names)
+    .trim();
+}
+
+/**
  * Transform drizzle-kit generated SQL for DSQL compatibility.
  * - statement-breakpoint → blank line
  * - CREATE [UNIQUE] INDEX → CREATE [UNIQUE] INDEX ASYNC
- * - REFERENCES clause removal (preserves column definition)
- * - FOREIGN KEY constraint removal
+ * - ALTER TABLE ... ADD CONSTRAINT (FOREIGN KEY / CHECK) → NOT VALID appended
  */
 export function transformSql(sql: string): string {
   let result = sql;
@@ -23,22 +35,20 @@ export function transformSql(sql: string): string {
   // Remove USING btree — DSQL indexes are B-tree by default and do not support the USING clause.
   result = result.replace(/\s+USING\s+btree/gi, '');
 
-  // Remove standalone FOREIGN KEY constraint lines BEFORE inline REFERENCES removal.
-  // The inline REFERENCES regex would strip the REFERENCES part, leaving a partial CONSTRAINT line.
-  // Pattern: ,\n\tCONSTRAINT "..." FOREIGN KEY (...) REFERENCES "..."("...")
-  result = result.replace(
-    /,\n\s*CONSTRAINT\s+"[^"]+"\s+FOREIGN\s+KEY\s*\([^)]*\)\s*REFERENCES\s*"[^"]*"\s*\("[^"]*"\)[^\n]*/gi,
-    '',
-  );
-  // Pattern without CONSTRAINT keyword: ,\n\tFOREIGN KEY (...) REFERENCES "..."("...")
-  result = result.replace(/,\n\s*FOREIGN\s+KEY\s*\([^)]*\)\s*REFERENCES\s*"[^"]*"\s*\("[^"]*"\)[^\n]*/gi, '');
-
-  // Remove inline REFERENCES from column definitions, preserving the column itself.
-  // e.g. "userId" text NOT NULL REFERENCES "User"("id") ON DELETE CASCADE → "userId" text NOT NULL
-  result = result.replace(
-    /\s+REFERENCES\s+"[^"]+"\("[^"]+"\)(\s+ON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION))*/gi,
-    '',
-  );
+  // ALTER TABLE ... ADD CONSTRAINT → append NOT VALID.
+  // DSQL requires NOT VALID when adding a CHECK or FOREIGN KEY constraint to an existing
+  // table; existing rows are checked separately via ALTER TABLE ASYNC ... VALIDATE CONSTRAINT.
+  // Inline constraints in CREATE TABLE take no NOT VALID and are left alone, as is
+  // ADD CONSTRAINT ... UNIQUE USING INDEX (its grammar has no NOT VALID).
+  result = result.replace(/ALTER\s+TABLE\s[^;]*?\bADD\s+CONSTRAINT\b[^;]*;/gi, (statement) => {
+    // Decide on the keyword-only view so quoted identifiers (e.g. a constraint named
+    // "check_positive") can neither trigger nor mask the match.
+    const stripped = stripForMatching(statement);
+    if (!/\bADD\s+CONSTRAINT\b/i.test(stripped)) return statement;
+    if (!/\b(?:FOREIGN\s+KEY|CHECK)\b/i.test(stripped)) return statement;
+    if (/\bNOT\s+VALID\b/i.test(stripped)) return statement; // already transformed
+    return statement.replace(/;$/, ' NOT VALID;');
+  });
 
   return result;
 }
@@ -54,18 +64,22 @@ const UNFIXABLE_PATTERNS: { pattern: RegExp; name: string; message: string }[] =
   { pattern: /\bSERIAL\b/i, name: 'SERIAL', message: 'Use IDENTITY columns or UUID instead.' },
   { pattern: /\bSET\s+NOT\s+NULL\b/i, name: 'SET NOT NULL', message: 'Table recreation required.' },
   { pattern: /\bDROP\s+NOT\s+NULL\b/i, name: 'DROP NOT NULL', message: 'Table recreation required.' },
-  { pattern: /\bSET\s+DEFAULT\b/i, name: 'SET DEFAULT', message: 'Table recreation required.' },
+  {
+    // Anchored to ALTER COLUMN: `ON DELETE SET DEFAULT` is a legal FK referential action.
+    pattern: /\bALTER\s+COLUMN\b[^;]*\bSET\s+DEFAULT\b/i,
+    name: 'SET DEFAULT',
+    message: 'Table recreation required.',
+  },
   { pattern: /\bDROP\s+DEFAULT\b/i, name: 'DROP DEFAULT', message: 'Table recreation required.' },
-  { pattern: /DROP\s+CONSTRAINT/i, name: 'DROP CONSTRAINT', message: 'Table recreation required.' },
   { pattern: /\bTRUNCATE\b/i, name: 'TRUNCATE', message: 'Use DELETE FROM instead.' },
   {
     // DSQL `ALTER TABLE ADD COLUMN` grammar is `ADD [COLUMN] name data_type [STORAGE ...]` only —
-    // no DEFAULT / NOT NULL / CHECK / UNIQUE / PRIMARY KEY. Anchored to ADD COLUMN so inline
-    // constraints in CREATE TABLE (which DSQL does allow) are not flagged.
-    pattern: /ADD\s+COLUMN\b[^;]*\b(?:DEFAULT|NOT\s+NULL|CHECK|UNIQUE|PRIMARY\s+KEY)\b/i,
+    // no DEFAULT / NOT NULL / CHECK / UNIQUE / PRIMARY KEY / REFERENCES. Anchored to ADD COLUMN so
+    // inline constraints in CREATE TABLE (which DSQL does allow) are not flagged.
+    pattern: /ADD\s+COLUMN\b[^;]*\b(?:DEFAULT|NOT\s+NULL|CHECK|UNIQUE|PRIMARY\s+KEY|REFERENCES)\b/i,
     name: 'ADD COLUMN with constraint',
     message:
-      'DSQL ADD COLUMN cannot carry DEFAULT/NOT NULL/CHECK/UNIQUE/PRIMARY KEY. Add the column nullable, then backfill via a data migration.',
+      'DSQL ADD COLUMN cannot carry DEFAULT/NOT NULL/CHECK/UNIQUE/PRIMARY KEY/REFERENCES. Add the column nullable, backfill via a data migration, then add the constraint with ALTER TABLE ... ADD CONSTRAINT ... NOT VALID.',
   },
 ];
 
@@ -78,22 +92,15 @@ const POST_TRANSFORM_CHECKS: { pattern: RegExp; name: string; message: string }[
     name: 'CREATE INDEX without ASYNC',
     message: 'CREATE INDEX must use ASYNC keyword.',
   },
-  { pattern: /REFERENCES\s+/i, name: 'REFERENCES', message: 'FOREIGN KEY / REFERENCES not supported.' },
-  { pattern: /FOREIGN\s+KEY/i, name: 'FOREIGN KEY', message: 'FOREIGN KEY not supported.' },
+  {
+    // Anchored to ADD CONSTRAINT so table constraints inside CREATE TABLE (no NOT VALID in
+    // that grammar) and ALTER TABLE ASYNC ... VALIDATE CONSTRAINT are not flagged.
+    pattern: /\bADD\s+CONSTRAINT\b(?![\s\S]*\bNOT\s+VALID\b)[\s\S]*\b(?:FOREIGN\s+KEY|CHECK)\b/i,
+    name: 'ADD CONSTRAINT without NOT VALID',
+    message:
+      'DSQL requires NOT VALID on ALTER TABLE ... ADD CONSTRAINT (CHECK/FOREIGN KEY). Append NOT VALID, then check existing rows with ALTER TABLE ASYNC ... VALIDATE CONSTRAINT.',
+  },
 ];
-
-/**
- * Normalize SQL for keyword matching: strip comments and double-quoted identifiers so
- * they can't cause false positives (e.g. a column named `"default"` must not match the
- * ADD COLUMN DEFAULT check). Removes: block comments, line comments, quoted identifiers.
- */
-function stripForMatching(sql: string): string {
-  return sql
-    .replace(/\/\*[\s\S]*?\*\//g, '') // block comments /* ... */
-    .replace(/--[^\n]*/g, '') // line comments -- ...
-    .replace(/"[^"]*"/g, ' ') // double-quoted identifiers ("default"/"unique"/table names)
-    .trim();
-}
 
 /**
  * Validate SQL for DSQL compatibility. Returns errors for unfixable patterns.

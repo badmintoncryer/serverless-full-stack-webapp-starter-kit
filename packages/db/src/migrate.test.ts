@@ -143,12 +143,25 @@ describe('migrate', () => {
     expect(queries).toContain('CREATE INDEX ASYNC "idx" ON "T" ("col");');
   });
 
-  test('M7a: inline REFERENCES is stripped at runtime (C2b)', async () => {
+  test('M7a: ADD CONSTRAINT FOREIGN KEY gets NOT VALID at runtime (C2b)', async () => {
     vi.mocked(fs.readdirSync).mockReturnValue(['0001.sql'] as unknown as ReturnType<typeof fs.readdirSync>);
-    vi.mocked(fs.readFileSync).mockReturnValue('ALTER TABLE "T" ADD COLUMN "userId" text REFERENCES "User"("id");');
+    vi.mocked(fs.readFileSync).mockReturnValue(
+      'ALTER TABLE "T" ADD CONSTRAINT "T_userId_fk" FOREIGN KEY ("userId") REFERENCES "User"("id");',
+    );
     const { client, queries } = createMockClient();
     await expect(migrate({ pool: createMockPool(client), migrationsDir: '/migrations' })).resolves.toBeUndefined();
-    expect(queries).toContain('ALTER TABLE "T" ADD COLUMN "userId" text;');
+    expect(queries).toContain(
+      'ALTER TABLE "T" ADD CONSTRAINT "T_userId_fk" FOREIGN KEY ("userId") REFERENCES "User"("id") NOT VALID;',
+    );
+  });
+
+  test('M7a2: rejects ADD COLUMN with an inline REFERENCES', async () => {
+    vi.mocked(fs.readdirSync).mockReturnValue(['0001.sql'] as unknown as ReturnType<typeof fs.readdirSync>);
+    vi.mocked(fs.readFileSync).mockReturnValue('ALTER TABLE "T" ADD COLUMN "userId" text REFERENCES "User"("id");');
+    const { client } = createMockClient();
+    await expect(migrate({ pool: createMockPool(client), migrationsDir: '/migrations' })).rejects.toThrow(
+      'ADD COLUMN with constraint',
+    );
   });
 
   test('M7b: rejects ALTER COLUMN TYPE', async () => {
@@ -205,13 +218,12 @@ describe('migrate', () => {
     );
   });
 
-  test('M7h: rejects DROP CONSTRAINT', async () => {
+  test('M7h: applies DROP CONSTRAINT (DSQL supports it)', async () => {
     vi.mocked(fs.readdirSync).mockReturnValue(['0001.sql'] as unknown as ReturnType<typeof fs.readdirSync>);
-    vi.mocked(fs.readFileSync).mockReturnValue('ALTER TABLE "T" DROP CONSTRAINT "c_unique"');
-    const { client } = createMockClient();
-    await expect(migrate({ pool: createMockPool(client), migrationsDir: '/migrations' })).rejects.toThrow(
-      'DROP CONSTRAINT',
-    );
+    vi.mocked(fs.readFileSync).mockReturnValue('ALTER TABLE "T" DROP CONSTRAINT "c_unique";');
+    const { client, queries } = createMockClient();
+    await expect(migrate({ pool: createMockPool(client), migrationsDir: '/migrations' })).resolves.toBeUndefined();
+    expect(queries).toContain('ALTER TABLE "T" DROP CONSTRAINT "c_unique";');
   });
 
   test('M8: executes files in sorted order', async () => {

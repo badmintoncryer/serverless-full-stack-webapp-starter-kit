@@ -39,14 +39,19 @@ describe('transformSql', () => {
     expect(transformSql(input)).toBe('CREATE INDEX ASYNC "idx" ON "T" ("col");');
   });
 
-  test('T5: inline REFERENCES removed, column definition preserved', () => {
+  test('T5: inline REFERENCES in CREATE TABLE passes through unchanged', () => {
     const result = transformSql(readFixture('add-fk-inline.input.sql'));
     expect(result).toBe(readFixture('add-fk-inline.expected.sql'));
   });
 
-  test('T6: CONSTRAINT FOREIGN KEY line removed', () => {
+  test('T6: CONSTRAINT FOREIGN KEY in CREATE TABLE passes through unchanged', () => {
     const result = transformSql(readFixture('add-fk-constraint.input.sql'));
     expect(result).toBe(readFixture('add-fk-constraint.expected.sql'));
+  });
+
+  test('T6b: ALTER TABLE ADD CONSTRAINT FOREIGN KEY → NOT VALID appended', () => {
+    const result = transformSql(readFixture('add-fk-not-valid.input.sql'));
+    expect(result).toBe(readFixture('add-fk-not-valid.expected.sql'));
   });
 
   test('T7: no-transform SQL passes through unchanged', () => {
@@ -54,7 +59,7 @@ describe('transformSql', () => {
     expect(transformSql(input)).toBe(readFixture('add-column.expected.sql'));
   });
 
-  test('T8: composite transform (breakpoint + INDEX + FK)', () => {
+  test('T8: composite transform (breakpoint + INDEX, FK preserved)', () => {
     const result = transformSql(readFixture('composite.input.sql'));
     expect(result).toBe(readFixture('composite.expected.sql'));
   });
@@ -96,9 +101,9 @@ describe('validateSql', () => {
     expect(errors.some((e) => e.pattern === 'DROP DEFAULT')).toBe(true);
   });
 
-  test('V8: DROP CONSTRAINT detected', () => {
+  test('V8: DROP CONSTRAINT is accepted (DSQL supports it)', () => {
     const errors = validateSql(readFixture('drop-constraint.input.sql'));
-    expect(errors.some((e) => e.pattern === 'DROP CONSTRAINT')).toBe(true);
+    expect(errors).toHaveLength(0);
   });
 
   test('V9: valid SQL has no errors', () => {
@@ -188,7 +193,7 @@ describe('validateStatement', () => {
   });
 });
 
-// FK-ban invariant regression tests (see ADR-003 Consequences).
+// FK invariant regression tests (see ADR-008 Consequences).
 //
 // The pipeline is: schema.ts (Drizzle DSL) → drizzle-kit generate → `.sql`
 // migration → runner (transformSql + validateStatement) → DSQL. Under
@@ -198,16 +203,20 @@ describe('validateStatement', () => {
 // SQL. The kit does NOT check FK syntax on the Drizzle DSL source; the
 // authority is here in dsql-compat, on the generated SQL.
 //
-// These tests lock the guarantees dsql-compat.ts must provide at that
-// funnel point:
-//   (1) transformSql removes every FK shape drizzle-kit or hand-written
-//       SQL can produce, preserving the column definition.
-//   (2) validateSql / validateStatement reject any residual REFERENCES /
-//       FOREIGN KEY that slips past transformSql (defence-in-depth).
-//   (3) The end-to-end transform → validate pipeline yields FK-free,
-//       DSQL-valid DDL for a drizzle-kit generated FK.
-describe('dsql-compat: FK / REFERENCES removal (invariants for ADR-003)', () => {
-  test('FK1: transformSql removes inline REFERENCES and preserves the column definition', () => {
+// DSQL supports FK constraints, but only accepts them via `ALTER TABLE ...
+// ADD CONSTRAINT` when the statement carries NOT VALID. These tests lock
+// the guarantees dsql-compat.ts must provide at that funnel point:
+//   (1) FK DDL that DSQL accepts as-is (CREATE TABLE inline / table-level)
+//       passes through untouched.
+//   (2) transformSql rewrites ALTER TABLE ... ADD CONSTRAINT into the DSQL
+//       dialect by appending NOT VALID, idempotently — check-dsql-compat.ts
+//       re-transforms committed files on every generate, and migrate.ts
+//       transforms again at runtime.
+//   (3) validateSql / validateStatement reject what DSQL's grammar still
+//       rejects: ADD CONSTRAINT without NOT VALID, ADD COLUMN with an
+//       inline REFERENCES (defence-in-depth for hand-written SQL).
+describe('dsql-compat: FK support (invariants for ADR-008)', () => {
+  test('FK1: inline REFERENCES in CREATE TABLE is preserved', () => {
     // Typical shape drizzle-kit emits from `.references(() => users.id)`.
     const input = [
       'CREATE TABLE "t" (',
@@ -216,14 +225,11 @@ describe('dsql-compat: FK / REFERENCES removal (invariants for ADR-003)', () => 
       ');',
     ].join('\n');
 
-    const result = transformSql(input);
-
-    expect(result).not.toMatch(/REFERENCES/i);
-    // Column definition itself is preserved.
-    expect(result).toContain('"userId" text NOT NULL');
+    expect(transformSql(input)).toBe(input);
+    expect(validateSql(transformSql(input))).toHaveLength(0);
   });
 
-  test('FK2: transformSql removes a standalone CONSTRAINT ... FOREIGN KEY line', () => {
+  test('FK2: table-level CONSTRAINT ... FOREIGN KEY in CREATE TABLE is preserved', () => {
     const input = [
       'CREATE TABLE "t" (',
       '\t"id" text PRIMARY KEY NOT NULL,',
@@ -232,74 +238,85 @@ describe('dsql-compat: FK / REFERENCES removal (invariants for ADR-003)', () => 
       ');',
     ].join('\n');
 
-    const result = transformSql(input);
-
-    expect(result).not.toMatch(/FOREIGN\s+KEY/i);
-    expect(result).not.toMatch(/REFERENCES/i);
-    expect(result).toContain('"userId" text NOT NULL');
+    expect(transformSql(input)).toBe(input);
+    expect(validateSql(transformSql(input))).toHaveLength(0);
   });
 
-  test('FK3: transformSql removes a FOREIGN KEY line without the CONSTRAINT keyword', () => {
-    // drizzle-kit's `foreignKey()` helper can emit FOREIGN KEY lines without a
-    // preceding CONSTRAINT clause. Covered by a separate regex branch in
-    // dsql-compat.ts; regression tested here.
-    const input = [
-      'CREATE TABLE "t" (',
-      '\t"id" text PRIMARY KEY NOT NULL,',
-      '\t"userId" text NOT NULL,',
-      '\tFOREIGN KEY ("userId") REFERENCES "users"("id")',
-      ');',
-    ].join('\n');
-
-    const result = transformSql(input);
-
-    expect(result).not.toMatch(/FOREIGN\s+KEY/i);
-    expect(result).not.toMatch(/REFERENCES/i);
+  test('FK3: ALTER TABLE ADD CONSTRAINT FOREIGN KEY gets NOT VALID appended', () => {
+    // Exact shape drizzle-kit emits for an FK added to an existing table.
+    const input = readFixture('add-fk-not-valid.input.sql');
+    expect(transformSql(input)).toBe(readFixture('add-fk-not-valid.expected.sql'));
   });
 
-  test('FK4: transformSql strips ON DELETE / ON UPDATE actions attached to inline REFERENCES', () => {
-    const input = 'ALTER TABLE "t" ADD COLUMN "userId" text NOT NULL REFERENCES "users"("id") ON DELETE CASCADE;';
-    const result = transformSql(input);
-    expect(result).not.toMatch(/REFERENCES/i);
-    expect(result).not.toMatch(/ON\s+DELETE/i);
-    expect(result).toContain('"userId" text NOT NULL');
+  test('FK4: NOT VALID appending is idempotent', () => {
+    const input = readFixture('add-fk-not-valid.input.sql');
+    const once = transformSql(input);
+    expect(transformSql(once)).toBe(once);
+    // An already-NOT VALID statement is left alone.
+    const already = readFixture('add-fk-not-valid.expected.sql');
+    expect(transformSql(already)).toBe(already);
   });
 
-  test('FK5: validateSql flags surviving REFERENCES as DSQL-incompatible', () => {
-    // If a hand-written migration bypasses transformSql (or transformSql regresses),
-    // the post-transform check must still catch REFERENCES so we never send FK DDL
-    // to DSQL.
-    const sql = 'CREATE TABLE "t" (\n\t"userId" text NOT NULL REFERENCES "users"("id")\n);';
-    const errors = validateSql(sql);
-    expect(errors.map((e) => e.pattern)).toContain('REFERENCES');
+  test('FK5: ALTER TABLE ADD CONSTRAINT CHECK also gets NOT VALID', () => {
+    const input = 'ALTER TABLE "t" ADD CONSTRAINT "t_qty_check" CHECK ("qty" > 0);';
+    expect(transformSql(input)).toBe('ALTER TABLE "t" ADD CONSTRAINT "t_qty_check" CHECK ("qty" > 0) NOT VALID;');
   });
 
-  test('FK6: validateSql flags surviving FOREIGN KEY as DSQL-incompatible', () => {
-    const sql = 'CREATE TABLE "t" (\n\tFOREIGN KEY ("userId") REFERENCES "users"("id")\n);';
-    const errors = validateSql(sql);
-    const patterns = errors.map((e) => e.pattern);
-    expect(patterns).toContain('FOREIGN KEY');
+  test('FK6: ADD CONSTRAINT ... UNIQUE USING INDEX is left untouched', () => {
+    // That grammar takes no NOT VALID. The second case guards the quoted-identifier
+    // path: a constraint *named* "check_..." must not be read as a CHECK constraint.
+    const unique = 'ALTER TABLE "t" ADD CONSTRAINT "t_title_unique" UNIQUE USING INDEX "t_title_idx";';
+    expect(transformSql(unique)).toBe(unique);
+    const named = 'ALTER TABLE "t" ADD CONSTRAINT "check_positive" UNIQUE USING INDEX "t_qty_idx";';
+    expect(transformSql(named)).toBe(named);
   });
 
-  test('FK7: validateStatement throws on a statement that still contains REFERENCES', () => {
-    const stmt = 'CREATE TABLE "t" (\n\t"userId" text NOT NULL REFERENCES "users"("id")\n);';
-    expect(() => validateStatement(stmt, 'test.sql')).toThrow(/REFERENCES|FOREIGN KEY/i);
+  test('FK7: ADD CONSTRAINT without NOT VALID is flagged', () => {
+    // Hand-written SQL that bypasses the appender (here: no trailing semicolon)
+    // must still be caught before it reaches DSQL.
+    const stmt = 'ALTER TABLE "t" ADD CONSTRAINT "t_userId_fk" FOREIGN KEY ("userId") REFERENCES "users"("id")';
+    expect(validateSql(stmt).map((e) => e.pattern)).toContain('ADD CONSTRAINT without NOT VALID');
+    expect(() => validateStatement(stmt, 'test.sql')).toThrow('ADD CONSTRAINT without NOT VALID');
   });
 
-  test('FK8: full generate path (transform then validate) yields FK-free, valid DDL', () => {
-    // End-to-end assertion: drizzle-kit output containing an FK survives
-    // transform + validate to produce zero errors and no FK residue.
+  test('FK8: full generate path (transform then validate) yields valid FK DDL', () => {
+    // End-to-end: breakpointed drizzle-kit output containing an FK survives
+    // transform + validate with the FK intact and NOT VALID applied.
     const generated = [
       'CREATE TABLE "t" (',
       '\t"id" text PRIMARY KEY NOT NULL,',
-      '\t"userId" text NOT NULL REFERENCES "users"("id")',
-      ');',
+      '\t"userId" text NOT NULL',
+      ');--> statement-breakpoint',
+      'ALTER TABLE "t" ADD CONSTRAINT "t_userId_users_id_fk" FOREIGN KEY ("userId") REFERENCES "users"("id") ON DELETE no action ON UPDATE no action;',
     ].join('\n');
 
     const transformed = transformSql(generated);
-    const errors = validateSql(transformed);
 
-    expect(errors).toHaveLength(0);
-    expect(transformed).not.toMatch(/REFERENCES|FOREIGN\s+KEY/i);
+    expect(validateSql(transformed)).toHaveLength(0);
+    expect(transformed).toContain('FOREIGN KEY ("userId") REFERENCES "users"("id")');
+    expect(transformed).toContain('NOT VALID;');
+  });
+
+  test('FK9: ALTER TABLE ASYNC ... VALIDATE CONSTRAINT is a transform fixed point', () => {
+    const stmt = 'ALTER TABLE ASYNC "t" VALIDATE CONSTRAINT "t_userId_users_id_fk";';
+    expect(transformSql(stmt)).toBe(stmt);
+    expect(validateSql(stmt)).toHaveLength(0);
+  });
+
+  test('FK10: ADD COLUMN with an inline REFERENCES is rejected', () => {
+    // DSQL's ADD COLUMN grammar carries no constraints. Add the column, backfill,
+    // then ADD CONSTRAINT ... NOT VALID.
+    const stmt = 'ALTER TABLE "t" ADD COLUMN "userId" text REFERENCES "users"("id");';
+    expect(validateSql(stmt).map((e) => e.pattern)).toContain('ADD COLUMN with constraint');
+  });
+
+  test('FK11: SET NULL / SET DEFAULT referential actions are not flagged', () => {
+    // The SET DEFAULT / SET NOT NULL unfixable patterns must not false-positive on
+    // FK referential actions.
+    const setNull = 'ALTER TABLE "t" ADD CONSTRAINT "fk" FOREIGN KEY ("a") REFERENCES "u"("id") ON DELETE SET NULL;';
+    const setDefault =
+      'ALTER TABLE "t" ADD CONSTRAINT "fk" FOREIGN KEY ("a") REFERENCES "u"("id") ON DELETE SET DEFAULT;';
+    expect(validateSql(transformSql(setNull))).toHaveLength(0);
+    expect(validateSql(transformSql(setDefault))).toHaveLength(0);
   });
 });

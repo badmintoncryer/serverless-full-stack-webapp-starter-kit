@@ -48,8 +48,23 @@ describe('check-dsql-compat integration', () => {
 
     const result = fs.readFileSync(sqlFile, 'utf8');
     expect(result).not.toContain('statement-breakpoint');
-    expect(result).not.toContain('REFERENCES');
+    // FK DDL that DSQL accepts as-is is preserved (ADR-008).
+    expect(result).toContain('REFERENCES "User"("id")');
     expect(result).toContain('CREATE INDEX ASYNC');
+  });
+
+  test('C1b: ALTER TABLE ADD CONSTRAINT is rewritten with NOT VALID', () => {
+    for (const f of fs.readdirSync(tmpDir)) fs.unlinkSync(path.join(tmpDir, f));
+
+    const sqlFile = path.join(tmpDir, '0001.sql');
+    fs.writeFileSync(
+      sqlFile,
+      'ALTER TABLE "TodoItem" ADD CONSTRAINT "TodoItem_userId_User_id_fk" FOREIGN KEY ("userId") REFERENCES "public"."User"("id") ON DELETE no action ON UPDATE no action;\n',
+    );
+
+    const { exitCode } = runCheckCompat(tmpDir);
+    expect(exitCode).toBe(0);
+    expect(fs.readFileSync(sqlFile, 'utf8')).toContain('ON UPDATE no action NOT VALID;');
   });
 
   test('C2: no-transform file unchanged', () => {
